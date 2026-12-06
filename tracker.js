@@ -31,6 +31,14 @@
     var COOKIE_ADCLICK = '_backendagency_adclick';
     var NINETY_DAYS_MIN = 129600;
     var AD_CLICK_KEYS = ['gclid', 'gbraid', 'wbraid'];
+    // Klik-ID's van andere advertentieplatforms (Meta, Microsoft, TikTok, LinkedIn)
+    var COOKIE_CLICKIDS = '_backendagency_clickids';
+    var OTHER_CLICK_KEYS = ['fbclid', 'msclkid', 'ttclid', 'li_fat_id'];
+    // Gehashte e-mail (SHA-256) voor het koppelen van bezoeken aan één klant
+    var STORAGE_EMAIL_HASH = '_backendagency_eh';
+    // Events waarop een bezoeker zich (mogelijk) bekendmaakt
+    var IDENT_EVENTS = ['purchase', 'login', 'sign_up', 'generate_lead', 'form_submit', 'begin_checkout',
+        'add_shipping_info', 'add_payment_info', 'newsletter_signup', 'contact'];
 
     // =====================================================================
     // HELPERS
@@ -393,6 +401,113 @@
         return { type: type, id: stored.substring(sep + 1) };
     }
 
+    // =====================================================================
+    // OVERIGE KLIK-ID'S (fbclid / msclkid / ttclid / li_fat_id)
+    // =====================================================================
+    // Zelfde aanpak als de Google Ads klik-ID: met advertentie-toestemming 90 dagen
+    // bewaren, zodat een latere aankoop aan de klik gekoppeld kan worden.
+    function getOtherClickIds() {
+        var fromUrl = {};
+        var hasUrl = false;
+        for (var i = 0; i < OTHER_CLICK_KEYS.length; i++) {
+            var v = getUrlParam(OTHER_CLICK_KEYS[i]);
+            if (v) { fromUrl[OTHER_CLICK_KEYS[i]] = rawDecode(v); hasUrl = true; }
+        }
+        if (!isGranted('ad_storage')) {
+            if (getCookie(COOKIE_CLICKIDS)) deleteCookie(COOKIE_CLICKIDS);
+            return fromUrl;
+        }
+        var stored = {};
+        try { stored = JSON.parse(rawDecode(getCookie(COOKIE_CLICKIDS) || '') || '{}') || {}; } catch (e) { stored = {}; }
+        if (typeof stored !== 'object' || Array.isArray(stored)) stored = {};
+        if (hasUrl) {
+            for (var k in fromUrl) {
+                if (Object.prototype.hasOwnProperty.call(fromUrl, k)) stored[k] = fromUrl[k];
+            }
+            if (cookiesWritable()) setCookie(COOKIE_CLICKIDS, encodeURIComponent(JSON.stringify(stored)), NINETY_DAYS_MIN);
+        }
+        var out = {};
+        for (var j = 0; j < OTHER_CLICK_KEYS.length; j++) {
+            var key = OTHER_CLICK_KEYS[j];
+            if (stored[key]) out[key] = String(stored[key]).substring(0, 500);
+        }
+        return out;
+    }
+
+    // =====================================================================
+    // EVENT-ID (ontdubbeling browser- en server-events, ook richting CAPI)
+    // =====================================================================
+    function newEventId() {
+        try {
+            if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+        } catch (e) {}
+        var s = '';
+        for (var i = 0; i < 32; i++) s += Math.floor(Math.random() * 16).toString(16);
+        return s.substring(0, 8) + '-' + s.substring(8, 12) + '-4' + s.substring(13, 16) + '-' +
+            s.substring(16, 20) + '-' + s.substring(20, 32);
+    }
+
+    // =====================================================================
+    // IDENTITEIT: GEHASHTE E-MAIL EN USER-ID
+    // =====================================================================
+    // Het e-mailadres zelf wordt NOOIT verstuurd (PII-filter blijft gelden).
+    // Alleen een SHA-256-hash van het genormaliseerde adres, en alleen met
+    // analytics-toestemming. De hash wordt voor de rest van de sessie onthouden.
+    var EMAIL_KEYS = ['email', 'user_email', 'customer_email', 'billing_email', 'email_address', 'sha256_email_address'];
+
+    function findEmail(data, eventName) {
+        if (!data || typeof data !== 'object') return null;
+        var candidates = [];
+        if (data.user_data && typeof data.user_data === 'object') {
+            candidates.push(data.user_data.email, data.user_data.email_address, data.user_data.sha256_email_address);
+        }
+        if (data.enhanced_conversion_data && typeof data.enhanced_conversion_data === 'object') {
+            candidates.push(data.enhanced_conversion_data.email);
+        }
+        if (IDENT_EVENTS.indexOf(eventName) > -1 || data.user_data) {
+            for (var i = 0; i < EMAIL_KEYS.length; i++) candidates.push(findKey(data, EMAIL_KEYS[i]));
+        }
+        for (var j = 0; j < candidates.length; j++) {
+            var c = candidates[j];
+            if (typeof c !== 'string') continue;
+            c = c.trim().toLowerCase();
+            if (/^[a-f0-9]{64}$/.test(c)) return { hashed: c };   // al gehasht aangeleverd
+            if (EMAIL_RE.test(c) && c.indexOf('@') > 0) return { plain: c };
+        }
+        return null;
+    }
+
+    function storedEmailHash() {
+        return storageGet('sessionStorage', STORAGE_EMAIL_HASH) || storageGet('localStorage', STORAGE_EMAIL_HASH);
+    }
+
+    function rememberEmailHash(h) {
+        if (!h) return;
+        storageSet('sessionStorage', STORAGE_EMAIL_HASH, h);
+        if (isGranted('analytics_storage')) storageSet('localStorage', STORAGE_EMAIL_HASH, h);
+    }
+
+    function sha256Hex(text) {
+        try {
+            if (!window.crypto || !window.crypto.subtle || typeof TextEncoder === 'undefined') return null;
+            return window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)).then(function(buf) {
+                var bytes = new Uint8Array(buf);
+                var hex = '';
+                for (var i = 0; i < bytes.length; i++) hex += ('0' + bytes[i].toString(16)).slice(-2);
+                return hex;
+            });
+        } catch (e) { return null; }
+    }
+
+    function findUserId(data, ecommerceObj) {
+        var uid = firstDefined(data.user_id, data.userId, data.customer_id, data.customerId,
+            ecommerceObj && ecommerceObj.customer_id, data.user && typeof data.user === 'object' ? data.user.id : null);
+        if (uid === null || typeof uid === 'object') return null;
+        uid = String(uid).trim();
+        if (!uid || EMAIL_RE.test(uid) || uid.length > 128) return null;  // nooit een e-mailadres als ID
+        return uid;
+    }
+
     document.addEventListener('visibilitychange', function() {
         isPaused = document.hidden;
         if(!isPaused) lastEventTime = Date.now();
@@ -489,6 +604,28 @@
       if (sentObjects.indexOf(data) > -1) return;
       sentObjects.push(data);
 
+      // Gehashte e-mail bepalen (alleen met analytics-toestemming). Hashen is
+      // asynchroon: dan wordt dit event pas na het hashen verstuurd.
+      var analyticsOk = isGranted('analytics_storage');
+      var email = null;
+      try { email = analyticsOk ? findEmail(data, String(data.event)) : null; } catch (e) { email = null; }
+      if (email && email.hashed) {
+          rememberEmailHash(email.hashed);
+          buildAndSend(data, email.hashed);
+          return;
+      }
+      if (email && email.plain) {
+          var pending = sha256Hex(email.plain);
+          if (pending && typeof pending.then === 'function') {
+              pending.then(function(h) { rememberEmailHash(h); buildAndSend(data, h); },
+                           function() { buildAndSend(data, storedEmailHash()); });
+              return;
+          }
+      }
+      buildAndSend(data, analyticsOk ? storedEmailHash() : null);
+    }
+
+    function buildAndSend(data, emailHash) {
       // GTM's eigen events: alleen paginaweergaven doorlaten. Klikken, scrolls en
       // formulieren meet dit script zelf; gtm.linkClick/gtm.scroll/gtm.formSubmit zouden
       // dubbel tellen, en gtm.dom/gtm.load/gtm.init/gtm.timer e.d. zijn ruis.
@@ -563,9 +700,16 @@
 
       if (isDebug) params.push('_dbg=1');
 
+      // Uniek ID per event (ontdubbeling in BigQuery en richting Meta CAPI e.d.)
+      var eventId = newEventId();
+      params.push('ep.event_id=' + encodeURIComponent(eventId));
+
       // Sessiestart / eerste bezoek alleen op het eerste event van een nieuwe sessie
+      var isSessionStart = false;
       if (pendingSessionStart) {
+          isSessionStart = true;
           params.push('_ss=1');
+          params.push('ep.ba_session_start=1');
           if (pendingFirstVisit) params.push('_fv=1');
           pendingSessionStart = false;
           pendingFirstVisit = false;
@@ -589,6 +733,38 @@
       // Google Ads klik-ID voor de server-tag (Google Ads conversies)
       var adClick = getAdClick();
       if (adClick && adClick.id) params.push('ep.ba_' + adClick.type + '=' + encodeURIComponent(adClick.id));
+
+      // Overige klik-ID's (Meta, Microsoft, TikTok, LinkedIn)
+      var otherClicks = getOtherClickIds();
+      for (var ck in otherClicks) {
+          if (Object.prototype.hasOwnProperty.call(otherClicks, ck)) {
+              params.push('ep.ba_' + ck + '=' + encodeURIComponent(otherClicks[ck]));
+          }
+      }
+
+      // Identiteit: user-ID (GA4 'uid') en gehashte e-mail, alleen met analytics-toestemming
+      var userId = null;
+      if (isGranted('analytics_storage')) {
+          userId = findUserId(data, ecommerceObj);
+          if (userId) storageSet('sessionStorage', '_backendagency_uid', userId);
+          else userId = storageGet('sessionStorage', '_backendagency_uid');
+      }
+      if (userId) {
+          params.push('uid=' + encodeURIComponent(userId));
+          params.push('ep.ba_user_id=' + encodeURIComponent(userId));
+      }
+      // Gehashte e-mail via het standaard veld voor user-provided data (em), niet als
+      // gewone event-parameter: die zou sGTM doorsturen naar GA4 (niet toegestaan).
+      if (emailHash) params.push('em=' + encodeURIComponent('tv.1~em.' + emailHash));
+      params.push('ep.login_state=' + (userId ? 'logged_in' : 'guest'));
+
+      // Volledige consentstatus (naast gcs) als losse parameters
+      if (hasConsentMode) {
+          ['analytics_storage', 'ad_storage', 'ad_user_data', 'ad_personalization'].forEach(function(ck2) {
+              var cv = consentValue(ck2);
+              params.push('ep.consent_' + ck2 + '=' + (cv || (isGranted(ck2) ? 'granted' : 'denied')));
+          });
+      }
 
       if (tid !== null) params.push('ep.transaction_id=' + encodeURIComponent(tid));
       if (val !== null) {
@@ -653,7 +829,17 @@
       if (hasConsentMode) {
           bqData.consent_analytics_storage = isGranted('analytics_storage') ? 'granted' : 'denied';
           bqData.consent_ad_storage = isGranted('ad_storage') ? 'granted' : 'denied';
+          bqData.consent_ad_user_data = isGranted('ad_user_data') ? 'granted' : 'denied';
+          bqData.consent_ad_personalization = isGranted('ad_personalization') ? 'granted' : 'denied';
       }
+      bqData.event_id = eventId;
+      if (isSessionStart) bqData.ba_session_start = '1';
+      if (adClick && adClick.id) bqData['ba_' + adClick.type] = adClick.id;
+      for (var ck3 in otherClicks) {
+          if (Object.prototype.hasOwnProperty.call(otherClicks, ck3)) bqData['ba_' + ck3] = otherClicks[ck3];
+      }
+      if (userId) bqData.ba_user_id = userId;
+      bqData.login_state = userId ? 'logged_in' : 'guest';
 
       for (var key in data) {
         if (Object.prototype.hasOwnProperty.call(data, key) && skip.indexOf(key) === -1 && handled.indexOf(key) === -1) {
