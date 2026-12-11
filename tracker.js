@@ -608,7 +608,10 @@
       // asynchroon: dan wordt dit event pas na het hashen verstuurd.
       var analyticsOk = isGranted('analytics_storage');
       var email = null;
-      try { email = analyticsOk ? findEmail(data, String(data.event)) : null; } catch (e) { email = null; }
+      // Eigen klik-events (email_click) bevatten het adres van de site, niet van de bezoeker:
+      // nooit als bezoekers-e-mail gebruiken.
+      var eigenObject = ownObjects.indexOf(data) > -1;
+      try { email = (analyticsOk && !eigenObject) ? findEmail(data, String(data.event)) : null; } catch (e) { email = null; }
       if (email && email.hashed) {
           rememberEmailHash(email.hashed);
           buildAndSend(data, email.hashed);
@@ -846,8 +849,12 @@
           var v = data[key];
           if (v === null || typeof v === 'object' || typeof v === 'function') continue;
           // Persoonsgegevens (e-mail, telefoon, naam, adres, ...) nooit meesturen
-          if (isPiiKey(key)) continue;
-          v = cleanValue(v);
+          // Uitzondering: het e-mailadres/telefoonnummer uit een mailto:/tel:-link die dit script zelf
+          // meet (email_click/phone_click). Dat is het gepubliceerde contactadres van de site zelf, geen
+          // gegevens van de bezoeker. Events die de site zelf in de dataLayer zet, vallen hier niet onder.
+          var siteContact = ownObjects.indexOf(data) > -1 && SITE_CONTACT_KEYS.indexOf(key) > -1;
+          if (!siteContact && isPiiKey(key)) continue;
+          if (!siteContact) v = cleanValue(v);
           params.push((isNumericValue(v) ? 'epn.' : 'ep.') + key + '=' + encodeURIComponent(v));
           bqData[key] = v;
         }
@@ -888,6 +895,16 @@
 
     function safePush(obj) {
         try { window.dataLayer.push(obj); } catch (err) {}
+    }
+
+    // Objecten die dit script zelf maakt (zie de uitzondering op de PII-filter in buildAndSend)
+    var ownObjects = [];
+    var SITE_CONTACT_KEYS = ['link_email', 'link_phone'];
+
+    function ownPush(obj) {
+        ownObjects.push(obj);
+        if (ownObjects.length > 50) ownObjects.shift();
+        safePush(obj);
     }
 
     // =====================================================================
@@ -938,6 +955,12 @@
     window.addEventListener('load', maybeLoadYouTubeApi);
 
     // --- KLIKKEN ---
+    // mailto: en tel: krijgen een eigen event met het adres/nummer, zodat je per contactadres
+    // (info@, sales@) of telefoonnummer een conversie kunt maken. Overige links blijven 'click'.
+    function linkText(a) {
+        return String(a.innerText || '').replace(/\s+/g, ' ').trim().substring(0, 100);
+    }
+
     document.addEventListener('click', function(e) {
         var a = e.target;
         while (a && a.tagName !== 'A' && a.nodeType === 1) {
@@ -945,9 +968,28 @@
         }
 
         if (!a || !a.href) return;
+        var href = String(a.getAttribute('href') || a.href).trim();
+        var proto = href.substring(0, 7).toLowerCase();
+
+        if (proto === 'mailto:') {
+            var adres = safeDecode(href.substring(7).split('?')[0].split(',')[0]).trim().toLowerCase();
+            if (!adres) return;
+            ownPush({ event: 'email_click', link_email: adres.substring(0, 120),
+                      link_domain: adres.indexOf('@') > -1 ? adres.split('@')[1] : '', link_text: linkText(a) });
+            return;
+        }
+        if (href.substring(0, 4).toLowerCase() === 'tel:') {
+            var ruw = href.substring(4);
+            try { ruw = decodeURIComponent(ruw); } catch (err) {}
+            var nummer = ruw.replace(/\(0\)/g, '').replace(/[^0-9+]/g, '');
+            if (!nummer) return;
+            ownPush({ event: 'phone_click', link_phone: nummer.substring(0, 30), link_text: linkText(a) });
+            return;
+        }
+
         var isExternal = a.hostname !== window.location.hostname;
         if (isExternal) safePush({ event: 'click', outbound: true, link_url: a.href });
-        else safePush({ event: 'click', link_url: a.href, link_text: String(a.innerText || '').trim().substring(0, 100) });
+        else safePush({ event: 'click', link_url: a.href, link_text: linkText(a) });
     }, true);
 
     // --- FORMULIEREN ---
@@ -964,16 +1006,68 @@
         return st;
     }
 
+    // Herkenbare naam voor een formulier: id, name, data-attribuut, het actiepad, een betekenisvolle
+    // class of (als laatste redmiddel) 'form@<pagina>'. Vroeger werd dat vaak alleen 'form'.
+    var GENERIEKE_CLASSES = /^(form|forms|row|col|container|wrapper|clearfix|js-|is-|has-|needs-validation|validate|ng-|was-validated)/i;
+
     function formIdOf(form) {
         if (!form) return 'no_form';
-        return form.id || form.getAttribute('name') || 'form';
+        var id = form.id || form.getAttribute('name') || form.getAttribute('data-form-id') ||
+                 form.getAttribute('data-formid') || form.getAttribute('data-form') || form.getAttribute('aria-label');
+        if (id) return String(id).trim().substring(0, 100);
+        var actie = form.getAttribute('action');
+        if (actie) {
+            try {
+                var pad = new URL(actie, location.href).pathname;
+                if (pad && pad !== location.pathname && pad !== '/') return 'action:' + pad.substring(0, 90);
+            } catch (err) {}
+        }
+        var classes = String(form.getAttribute('class') || '').split(/\s+/);
+        for (var i = 0; i < classes.length; i++) {
+            if (classes[i] && !GENERIEKE_CLASSES.test(classes[i])) return 'class:' + classes[i].substring(0, 90);
+        }
+        return 'form@' + location.pathname.substring(0, 90);
+    }
+
+    // Soort formulier: 'search' (zoekveld), 'filter' (filters/sorteren) of 'form' (de rest).
+    var ZOEKVELDEN = /^(q|s|search|query|zoek|zoekterm|zoekopdracht|keyword|keywords|k|term|searchterm|search_query)$/i;
+    var FILTERWOORDEN = /filter|facet|sort|orderby|order-by|layered|refine/i;
+
+    function zoekveldVan(form) {
+        if (!form || !form.elements) return null;
+        for (var i = 0; i < form.elements.length; i++) {
+            var el = form.elements[i];
+            if (el.type === 'search' || (el.tagName === 'INPUT' && ZOEKVELDEN.test(el.name || ''))) return el;
+        }
+        return null;
+    }
+
+    function formSoort(form) {
+        if (!form || form.tagName !== 'FORM') return 'form';
+        var kenmerken = [form.id, form.getAttribute('name'), form.getAttribute('class'), form.getAttribute('action'),
+                         form.getAttribute('role')].join(' ');
+        if (String(form.getAttribute('role') || '').toLowerCase() === 'search' || zoekveldVan(form) ||
+            /(^|[^a-z])(search|zoek)/i.test(kenmerken)) {
+            return 'search';
+        }
+        if (FILTERWOORDEN.test(kenmerken)) return 'filter';
+        // Formulieren met expliciet method="get" en zonder contactvelden zijn vrijwel altijd filters of
+        // sorteringen. Zonder method-attribuut (JS-formulieren, HubSpot) blijft het gewoon een formulier.
+        if (String(form.getAttribute('method') || '').toLowerCase() === 'get' &&
+            !form.querySelector('textarea, input[type=email], input[type=tel], input[type=password]')) {
+            return 'filter';
+        }
+        return 'form';
     }
 
     function onFieldChange(e) {
         var t = e.target;
         if (!t || ['INPUT', 'SELECT', 'TEXTAREA'].indexOf(t.tagName) === -1) return;
         if (t.type === 'hidden' || t.type === 'submit' || t.type === 'button') return;
-        var st = getFormState(t.form || null);
+        // Alleen echte formulieren: losse velden (zoekbalken zonder form) en zoek-/filterformulieren
+        // gaven veel ruis in form_abandonment.
+        if (!t.form || formSoort(t.form) !== 'form') return;
+        var st = getFormState(t.form);
         st.touched = true;
         st.lastField = t.id || t.name || 'unknown';
     }
@@ -981,14 +1075,23 @@
     document.addEventListener('change', onFieldChange, true);
 
     document.addEventListener('submit', function(e) {
-        var st = getFormState(e.target);
+        var form = e.target;
+        var soort = formSoort(form);
+        if (soort === 'search') {
+            var veld = zoekveldVan(form);
+            var term = veld ? String(veld.value || '').trim().substring(0, 100) : '';
+            safePush({ event: 'search', search_term: term, form_id: formIdOf(form) });
+            return;
+        }
+        if (soort === 'filter') return;  // filters en sorteren zijn geen conversie
+        var st = getFormState(form);
         st.submitted = true;
-        safePush({ event: 'form_submit', form_id: formIdOf(e.target) });
+        safePush({ event: 'form_submit', form_id: formIdOf(form) });
     }, true);
 
     window.addEventListener('pagehide', function() {
         formStates.forEach(function(st) {
-            if (st.touched && !st.submitted && !st.reported) {
+            if (st.form && st.touched && !st.submitted && !st.reported) {
                 st.reported = true;
                 safePush({ event: 'form_abandonment', form_id: formIdOf(st.form), field_id: st.lastField });
             }
