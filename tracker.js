@@ -1012,7 +1012,8 @@
 
     function formIdOf(form) {
         if (!form) return 'no_form';
-        var id = form.id || form.getAttribute('name') || form.getAttribute('data-form-id') ||
+        // getAttribute i.p.v. form.id: een veld met name="id" in het formulier overschrijft form.id
+        var id = form.getAttribute('id') || form.getAttribute('name') || form.getAttribute('data-form-id') ||
                  form.getAttribute('data-formid') || form.getAttribute('data-form') || form.getAttribute('aria-label');
         if (id) return String(id).trim().substring(0, 100);
         var actie = form.getAttribute('action');
@@ -1031,7 +1032,9 @@
 
     // Soort formulier: 'search' (zoekveld), 'filter' (filters/sorteren) of 'form' (de rest).
     var ZOEKVELDEN = /^(q|s|search|query|zoek|zoekterm|zoekopdracht|keyword|keywords|k|term|searchterm|search_query)$/i;
-    var FILTERWOORDEN = /filter|facet|sort|orderby|order-by|layered|refine/i;
+    // Ook winkel-formulieren die geen lead zijn: taal/land/valuta kiezen en product in winkelmand
+    // (add_to_cart wordt apart gemeten).
+    var FILTERWOORDEN = /filter|facet|sort|orderby|order-by|layered|refine|localization|currency|country-selector|language-selector|\/cart\/add|\/cart\/change|add-to-cart|addtocart/i;
 
     function zoekveldVan(form) {
         if (!form || !form.elements) return null;
@@ -1044,7 +1047,7 @@
 
     function formSoort(form) {
         if (!form || form.tagName !== 'FORM') return 'form';
-        var kenmerken = [form.id, form.getAttribute('name'), form.getAttribute('class'), form.getAttribute('action'),
+        var kenmerken = [form.getAttribute('id'), form.getAttribute('name'), form.getAttribute('class'), form.getAttribute('action'),
                          form.getAttribute('role')].join(' ');
         if (String(form.getAttribute('role') || '').toLowerCase() === 'search' || zoekveldVan(form) ||
             /(^|[^a-z])(search|zoek)/i.test(kenmerken)) {
