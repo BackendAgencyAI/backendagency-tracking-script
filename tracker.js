@@ -694,6 +694,9 @@
         'dr=' + encodeURIComponent(sanitizeUrl(document.referrer || '')),
         'ul=' + (navigator.language || 'nl-nl').toLowerCase(), 'seg=1'
       ];
+      // Paginatitel (komt in sGTM/BigQuery als page_title); e-mailadressen eruit, zoals bij de URL
+      var titel = redactString(String(document.title || '')).replace(/\s+/g, ' ').trim().substring(0, 300);
+      if (titel) params.push('dt=' + encodeURIComponent(titel));
 
       // Sessiedata ook als event parameters, zodat BQ deze direct pakt
       params.push('ep.ga_session_id=' + encodeURIComponent(identity.sid));
